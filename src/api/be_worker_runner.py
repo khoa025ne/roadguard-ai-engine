@@ -16,11 +16,13 @@ import time
 from decimal import Decimal, InvalidOperation
 from uuid import UUID, uuid5
 
-from .be_worker_contract import (SOURCE_CLASSES, ValidationError, normalized_bbox,
+from .be_worker_contract import (SOURCE_CLASSES, TELEMETRY_INPUT_NAME, TELEMETRY_MAX_BYTES,
+                                 TELEMETRY_MEDIA_TYPE, ValidationError, normalized_bbox,
                                  seconds_to_ms, validate_result)
 from .be_worker import _publish, _safe_path, _verify_file
 from .be_worker_store import WorkerStoreError
 from ..ingestion.embedded_srt import ExtractionError, extract_srt
+from ..ingestion.srt_parser import DJISRTParser
 
 FT95_SHA256 = 'bc14e1f0378310640d0e04583982ebb377475211d6d42837f2db494e32ed95a0'
 PREPROCESSING_VERSION = 'ffmpeg-pts-v1'
@@ -102,7 +104,7 @@ class FFmpegMedia:
         # One record per decoded frame. nb_frames/r_frame_rate are never clocks.
         raw = _bounded_command([self.ffprobe, '-v', 'error', '-select_streams', 'v:0',
             '-show_frames', '-show_entries', 'frame=best_effort_timestamp_time',
-            '-of', 'json', str(video)], check)
+            '-of', 'json', str(video)], check, timeout=300)
         rows = json.loads(raw)['frames']
         pts = FrameTimeline(origin_text)
         previous = -1.0
@@ -387,23 +389,26 @@ class WorkerRunner:
                 observed.append(observation)
             if len(observed) != len(selected):
                 raise RunnerError('FRAME_EXTRACTION_MISMATCH')
-            telemetry = {'source': 'NONE', 'outcome': 'EXTRACTION_FAILED',
-                'sourceVideoSha256': payload['inputSha256'], 'streamIndex': None,
-                'extractorVersion': 'embedded-srt-v1', 'srtArtifact': None}
-            srt = work / 'telemetry.srt'
-            try:
-                options = {'timeout': 60, 'max_bytes': 16*1024*1024}
-                if isinstance(self.media, FFmpegMedia):
-                    options.update(ffmpeg=self.media.ffmpeg, ffprobe=self.media.ffprobe)
-                proof = self.telemetry_extractor(video, srt, **options)
-                telemetry.update(source='EMBEDDED', outcome='EXTRACTED_VALID', streamIndex=proof['stream_index'],
-                    srtArtifact=publish(srt, 'telemetry', 'application/x-subrip'))
-            except ExtractionError as exc:
-                code = str(exc)
-                telemetry['outcome'] = code if code in {'NO_SUBTITLE_STREAM', 'UNSUPPORTED_STREAM',
-                    'INVALID_TELEMETRY', 'TELEMETRY_AMBIGUOUS'} else 'EXTRACTION_FAILED'
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-                pass
+            if 'telemetryInput' in payload:
+                telemetry = self._sidecar_telemetry(payload, duration, work, publish)
+            else:
+                telemetry = {'source': 'NONE', 'outcome': 'EXTRACTION_FAILED',
+                    'sourceVideoSha256': payload['inputSha256'], 'streamIndex': None,
+                    'extractorVersion': 'embedded-srt-v1', 'srtArtifact': None}
+                srt = work / 'telemetry.srt'
+                try:
+                    options = {'timeout': 60, 'max_bytes': TELEMETRY_MAX_BYTES}
+                    if isinstance(self.media, FFmpegMedia):
+                        options.update(ffmpeg=self.media.ffmpeg, ffprobe=self.media.ffprobe)
+                    proof = self.telemetry_extractor(video, srt, **options)
+                    telemetry.update(source='EMBEDDED', outcome='EXTRACTED_VALID', streamIndex=proof['stream_index'],
+                        srtArtifact=publish(srt, 'telemetry', TELEMETRY_MEDIA_TYPE))
+                except ExtractionError as exc:
+                    code = str(exc)
+                    telemetry['outcome'] = code if code in {'NO_SUBTITLE_STREAM', 'UNSUPPORTED_STREAM',
+                        'INVALID_TELEMETRY', 'TELEMETRY_AMBIGUOUS'} else 'EXTRACTION_FAILED'
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                    pass
             check()
             result['telemetry'] = telemetry
             if telemetry['outcome'] != 'EXTRACTED_VALID':
@@ -417,3 +422,36 @@ class WorkerRunner:
                 sort_keys=True, separators=(',', ':'), allow_nan=False), encoding='utf-8')
             result['rawArtifact'] = publish(raw, 'raw', 'application/json')
             return validate_result(result, payload)
+
+    def _sidecar_telemetry(self, payload, duration, work, publish):
+        expected = payload['telemetryInput']
+        telemetry = {'source': 'NONE', 'outcome': expected['outcome'],
+            'sourceVideoSha256': payload['inputSha256'], 'streamIndex': expected['streamIndex'],
+            'extractorVersion': expected['extractorVersion'], 'srtArtifact': None}
+        if expected['outcome'] != 'EXTRACTED_VALID':
+            return telemetry
+
+        telemetry['outcome'] = 'EXTRACTION_FAILED'
+        try:
+            path = _safe_path(self.root, payload['attemptId'], TELEMETRY_INPUT_NAME)
+            if not path.is_file():
+                return telemetry
+            with path.open('rb') as stream:
+                content = stream.read(expected['bytes'] + 1)
+            if len(content) != expected['bytes'] or hashlib.sha256(content).hexdigest() != expected['sha256']:
+                return telemetry
+            try:
+                DJISRTParser().validate_embedded(content.decode('utf-8'), duration)
+            except ValueError:
+                telemetry['outcome'] = 'INVALID_TELEMETRY'
+                return telemetry
+            # Validate the clipped timeline, but preserve the original admitted
+            # SRT bytes for BE to ingest and clip in its authoritative timeline.
+            srt = work / 'telemetry.srt'
+            srt.write_bytes(content)
+            artifact = publish(srt, 'telemetry', TELEMETRY_MEDIA_TYPE)
+        except (OSError, WorkerStoreError, RunnerError):
+            return telemetry
+
+        telemetry.update(source='EMBEDDED', outcome='EXTRACTED_VALID', srtArtifact=artifact)
+        return telemetry

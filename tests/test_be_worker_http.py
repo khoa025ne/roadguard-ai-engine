@@ -4,6 +4,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
+from threading import Event
 import unittest
 
 from fastapi.testclient import TestClient
@@ -87,6 +88,73 @@ class WorkerHttpTests(unittest.TestCase):
         self.assertEqual(self.client.get(self.url + "/result", headers=self.auth).status_code, 409)
         self.assertEqual(self.client.post(self.url + "/cancel", headers=self.auth).json()["state"], "CANCELLED")
         self.assertEqual(self.client.post(self.url + "/cancel", headers=self.auth).status_code, 200)
+
+    def admit_v2(self):
+        fixture = FIXTURES.with_name("ai-worker-v2")
+        self.srt = (fixture / "telemetry.srt").read_bytes()
+        self.payload = json.loads((fixture / "admission.json").read_text())
+        self.payload.update(inputBytes=len(self.video), inputSha256=hashlib.sha256(self.video).hexdigest())
+        self.assertEqual(self.admit().status_code, 202)
+        return self.root / self.payload["attemptId"] / "telemetry-input.srt"
+
+    def upload_srt(self, data=None, **headers):
+        return self.client.put(self.url + "/telemetry-input", content=self.srt if data is None else data,
+                               headers={**self.auth, "Content-Type": "application/x-subrip", **headers})
+
+    def test_sidecar_publication_and_replay_survive_restart(self):
+        path = self.admit_v2()
+        response = self.upload_srt()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["state"], "AWAITING_INPUT")
+        self.assertEqual(path.read_bytes(), self.srt)
+        restarted = create_app(self.root, TOKEN)
+        restarted.state.capacity_checker = lambda *args: None
+        self.client = TestClient(restarted)
+        self.assertEqual(self.admit().status_code, 200)
+        self.assertEqual(self.upload().json()["state"], "QUEUED")
+        self.assertEqual(self.upload_srt().json()["state"], "QUEUED")
+        self.assertEqual(path.read_bytes(), self.srt)
+        self.assertCountEqual([item.name for item in path.parent.iterdir()], ["input.mp4", path.name])
+
+    def test_rejected_optional_sidecar_leaves_video_eligible(self):
+        path = self.admit_v2()
+        self.assertEqual(self.client.put(self.url + "/telemetry-input", content=self.srt).status_code, 401)
+        self.assertEqual(self.upload_srt(**{"Content-Type": "application/octet-stream"}).status_code, 422)
+        self.assertEqual(self.upload_srt(b"X" * len(self.srt)).status_code, 422)
+        self.assertEqual(self.upload_srt(self.srt + b"X", **{"Content-Length": str(len(self.srt))}).status_code, 422)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.upload().json()["state"], "QUEUED")
+        self.assertEqual(self.upload_srt().status_code, 409)
+        self.assertFalse(path.exists())
+
+    def test_parallel_sidecar_uploads_keep_one_attempt_artifact(self):
+        path = self.admit_v2()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(lambda _: self.upload_srt().status_code, range(2)))
+        self.assertEqual(statuses, [200, 200])
+        self.assertEqual([item.name for item in path.parent.iterdir()], [path.name])
+        self.assertEqual(path.read_bytes(), self.srt)
+
+    def test_in_flight_sidecar_cannot_first_publish_after_video_queues(self):
+        path = self.admit_v2()
+        started = Event()
+        finish = Event()
+
+        def body():
+            started.set()
+            if not finish.wait(5):
+                raise TimeoutError("Video did not queue")
+            yield self.srt
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            response = pool.submit(self.upload_srt, body())
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertEqual(self.upload().json()["state"], "QUEUED")
+            finally:
+                finish.set()
+            self.assertEqual(response.result(timeout=5).status_code, 409)
+        self.assertFalse(path.exists())
 
     def test_capacity_failure_has_safe_error(self):
         from src.api.be_worker_store import WorkerStoreError

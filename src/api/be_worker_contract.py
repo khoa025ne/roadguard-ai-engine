@@ -1,4 +1,4 @@
-"""Strict private rg-ai-worker-v1 validation. No HTTP/framework dependency."""
+"""Strict private worker validation. No HTTP/framework dependency."""
 import json
 import math
 import re
@@ -6,6 +6,13 @@ from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID
 
 CONTRACT_VERSION = "rg-ai-worker-v1"
+SIDECAR_CONTRACT_VERSION = "rg-ai-worker-v2"
+TELEMETRY_EXTRACTOR_VERSION = "be-ffmpeg-dji-v1"
+TELEMETRY_INPUT_NAME = "telemetry-input.srt"
+TELEMETRY_MEDIA_TYPE = "application/x-subrip"
+TELEMETRY_MAX_BYTES = 16 * 1024 * 1024
+TELEMETRY_OUTCOMES = ("EXTRACTED_VALID", "NO_SUBTITLE_STREAM", "UNSUPPORTED_STREAM",
+                      "INVALID_TELEMETRY", "TELEMETRY_AMBIGUOUS", "EXTRACTION_FAILED")
 SOURCE_CLASSES = ("alligator crack", "longitudinal crack", "oblique crack", "pothole", "repair", "transverse crack")
 STATES = ("AWAITING_INPUT", "QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED")
 UUID_FIELDS = ("projectId", "jobId", "attemptId", "datasetId", "sourceVideoFileId", "modelVersionId")
@@ -55,11 +62,38 @@ def _hash(value, name):
         _fail(name)
 
 
+def _admission_fields(payload):
+    if type(payload) is not dict:
+        _fail("admission fields")
+    version = payload.get("contractVersion")
+    if version == CONTRACT_VERSION:
+        return ADMISSION_FIELDS
+    if version == SIDECAR_CONTRACT_VERSION:
+        return ADMISSION_FIELDS | {"telemetryInput"}
+    _fail("contractVersion")
+
+
+def _telemetry_input(value):
+    _keys(value, {"outcome", "streamIndex", "extractorVersion", "sha256", "bytes"}, "telemetryInput")
+    if value["outcome"] not in TELEMETRY_OUTCOMES:
+        _fail("telemetryInput outcome")
+    if value["extractorVersion"] != TELEMETRY_EXTRACTOR_VERSION:
+        _fail("telemetryInput extractorVersion")
+    valid = value["outcome"] == "EXTRACTED_VALID"
+    if valid or value["streamIndex"] is not None:
+        _integer(value["streamIndex"], 0, 2147483647, "telemetryInput streamIndex")
+    if valid:
+        _hash(value["sha256"], "telemetryInput sha256")
+        _integer(value["bytes"], 1, TELEMETRY_MAX_BYTES, "telemetryInput bytes")
+    elif value["sha256"] is not None or value["bytes"] is not None:
+        _fail("telemetryInput artifact")
+    return dict(value)
+
+
 def validate_admission(payload):
     """Return a detached normalized JSON object; reject missing/extra fields."""
-    _keys(payload, ADMISSION_FIELDS, "admission")
-    if payload["contractVersion"] != CONTRACT_VERSION:
-        _fail("contractVersion")
+    fields = _admission_fields(payload)
+    _keys(payload, fields, "admission")
     for name in UUID_FIELDS:
         _uuid(payload[name], name)
     for name in HASH_FIELDS:
@@ -70,7 +104,10 @@ def validate_admission(payload):
     for name, maximum in INTEGER_LIMITS.items():
         _integer(payload[name], 1, maximum, name)
     _number(payload["sampleFps"], 0, 30, "sampleFps", exclusive_min=True)
-    return dict(payload, sampleFps=float(payload["sampleFps"]))
+    normalized = dict(payload, sampleFps=float(payload["sampleFps"]))
+    if "telemetryInput" in fields:
+        normalized["telemetryInput"] = _telemetry_input(payload["telemetryInput"])
+    return normalized
 
 
 def canonical_admission(payload):
@@ -114,9 +151,10 @@ def _artifact(value, frame=False):
 def validate_result(payload, admission):
     """Validate immutable result metadata; bytes/hash verification is transport's job."""
     expected = validate_admission(admission)
-    _keys(payload, ADMISSION_FIELDS | {"resultId", "rawArtifact", "frameArtifacts", "detections",
-                                       "telemetry", "roadMaskStatus", "limitations"}, "result")
-    actual = validate_admission({k: payload[k] for k in ADMISSION_FIELDS})
+    admission_fields = _admission_fields(expected)
+    _keys(payload, admission_fields | {"resultId", "rawArtifact", "frameArtifacts", "detections",
+                                        "telemetry", "roadMaskStatus", "limitations"}, "result")
+    actual = validate_admission({k: payload[k] for k in admission_fields})
     if canonical_admission(actual) != canonical_admission(expected):
         _fail("result admission identity")
     _uuid(payload["resultId"], "resultId")
@@ -163,7 +201,7 @@ def validate_result(payload, admission):
         _fail("telemetry sourceVideoSha256")
     if telemetry["source"] not in ("EMBEDDED", "PAIRED_SRT", "NONE"):
         _fail("telemetry source")
-    if telemetry["outcome"] not in ("EXTRACTED_VALID", "NO_SUBTITLE_STREAM", "UNSUPPORTED_STREAM", "INVALID_TELEMETRY", "TELEMETRY_AMBIGUOUS", "EXTRACTION_FAILED"):
+    if telemetry["outcome"] not in TELEMETRY_OUTCOMES:
         _fail("telemetry outcome")
     if telemetry["streamIndex"] is not None:
         _integer(telemetry["streamIndex"], 0, 2147483647, "streamIndex")
@@ -174,11 +212,13 @@ def validate_result(payload, admission):
         _keys(srt, {"artifactId", "sha256", "bytes", "mediaType"}, "srtArtifact")
         _uuid(srt["artifactId"], "srtArtifactId")
         _hash(srt["sha256"], "srt sha256")
-        _integer(srt["bytes"], 1, 16777216, "srt bytes")
-        if srt["mediaType"] != "application/x-subrip" or srt["artifactId"] in artifact_ids:
+        _integer(srt["bytes"], 1, TELEMETRY_MAX_BYTES, "srt bytes")
+        if srt["mediaType"] != TELEMETRY_MEDIA_TYPE or srt["artifactId"] in artifact_ids:
             _fail("srtArtifact")
     if telemetry["outcome"] == "EXTRACTED_VALID" and (telemetry["srtArtifact"] is None or telemetry["source"] == "NONE"):
         _fail("valid telemetry artifact")
+    if expected["contractVersion"] == SIDECAR_CONTRACT_VERSION:
+        _verify_telemetry_result(telemetry, expected["telemetryInput"])
     if payload["roadMaskStatus"] not in ("AVAILABLE", "NOT_AVAILABLE"):
         _fail("roadMaskStatus")
     if type(payload["limitations"]) is not list or len(payload["limitations"]) > 32:
@@ -187,3 +227,21 @@ def validate_result(payload, admission):
         if type(limitation) is not str or re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", limitation) is None:
             _fail("limitations")
     return json.loads(json.dumps(payload, allow_nan=False))
+
+
+def _verify_telemetry_result(telemetry, expected):
+    if (telemetry["extractorVersion"] != expected["extractorVersion"] or
+            telemetry["streamIndex"] != expected["streamIndex"]):
+        _fail("telemetry input provenance")
+    outcome = telemetry["outcome"]
+    artifact = telemetry["srtArtifact"]
+    if outcome == "EXTRACTED_VALID":
+        if (expected["outcome"] != outcome or telemetry["source"] != "EMBEDDED" or
+                artifact["sha256"] != expected["sha256"] or artifact["bytes"] != expected["bytes"]):
+            _fail("telemetry input artifact")
+    else:
+        allowed = ("EXTRACTION_FAILED", "INVALID_TELEMETRY")
+        if expected["outcome"] != "EXTRACTED_VALID":
+            allowed = (expected["outcome"],)
+        if outcome not in allowed or telemetry["source"] != "NONE" or artifact is not None:
+            _fail("telemetry input outcome")

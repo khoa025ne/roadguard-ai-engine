@@ -191,6 +191,18 @@ class WorkerStore:
             (marker, now, attempt_id))
         return self._find(connection, attempt_id)
 
+    def publish_telemetry_input(self, attempt_id, publish):
+        """Serialize sidecar publication against the transition to QUEUED.
+
+        The caller owns atomic file publication and integrity checks. A published
+        sidecar is independently verified when read, including after restart.
+        """
+        with self._transaction() as connection:
+            self._expire(connection, self.clock())
+            record = self._find(connection, attempt_id)
+            publish(record["state"] == "AWAITING_INPUT")
+            return record
+
     def claim_next(self):
         """Atomically claim the earliest admitted queued attempt, if none runs."""
         with self._transaction() as connection:

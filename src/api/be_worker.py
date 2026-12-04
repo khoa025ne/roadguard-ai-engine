@@ -5,6 +5,7 @@ non-replacing rename/link. A crash between publication and the SQLite marker is
 reconciled by an identical upload: verify the published bytes, then mark queued.
 Never infer a verified marker merely from the presence of a filename.
 """
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
@@ -19,7 +20,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.exceptions import HTTPException
 
-from .be_worker_contract import ValidationError, validate_admission, validate_result
+from .be_worker_contract import (TELEMETRY_INPUT_NAME, TELEMETRY_MEDIA_TYPE, ValidationError,
+                                 validate_admission, validate_result)
 from .be_worker_store import WorkerStore, WorkerStoreError
 
 CONTROL_LIMIT = 64 * 1024
@@ -90,6 +92,36 @@ def _publish(temporary, final):
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+
+
+def _publish_or_verify(temporary, final, expected):
+    try:
+        _publish(temporary, final)
+    except FileExistsError:
+        _verify_file(final, expected)
+
+
+@asynccontextmanager
+async def _receive_verified_file(request, directory, expected):
+    fd, temporary = tempfile.mkstemp(prefix=".upload-", dir=directory)
+    temporary = Path(temporary)
+    try:
+        digest = hashlib.sha256()
+        count = 0
+        with os.fdopen(fd, "wb") as stream:
+            async for chunk in request.stream():
+                count += len(chunk)
+                if count > expected["bytes"]:
+                    raise WorkerStoreError("INPUT_CHECKSUM_MISMATCH", 422)
+                digest.update(chunk)
+                stream.write(chunk)
+            if count != expected["bytes"] or digest.hexdigest() != expected["sha256"]:
+                raise WorkerStoreError("INPUT_CHECKSUM_MISMATCH", 422)
+            stream.flush()
+            os.fsync(stream.fileno())
+        yield temporary
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def check_capacity(root, payload, store):
@@ -223,30 +255,40 @@ def create_app(data_root, token, store=None):
         directory = _safe_path(root, attempt_id)
         directory.mkdir(exist_ok=True)
         final = _safe_path(root, attempt_id, "input.mp4")
-        fd, temporary = tempfile.mkstemp(prefix=".upload-", dir=directory)
-        temporary = Path(temporary)
-        try:
-            digest = hashlib.sha256()
-            count = 0
-            with os.fdopen(fd, "wb") as stream:
-                async for chunk in request.stream():
-                    count += len(chunk)
-                    if count > payload["inputBytes"]:
-                        raise WorkerStoreError("INPUT_CHECKSUM_MISMATCH", 422)
-                    digest.update(chunk)
-                    stream.write(chunk)
-                if count != payload["inputBytes"] or digest.hexdigest() != payload["inputSha256"]:
-                    raise WorkerStoreError("INPUT_CHECKSUM_MISMATCH", 422)
-                stream.flush()
-                os.fsync(stream.fileno())
-            try:
-                _publish(temporary, final)
-            except FileExistsError:
-                _verify_file(final, {"bytes": payload["inputBytes"], "sha256": payload["inputSha256"]})
+        expected = {"bytes": payload["inputBytes"], "sha256": payload["inputSha256"]}
+        async with _receive_verified_file(request, directory, expected) as upload:
+            _publish_or_verify(upload, final, expected)
             verified = app.state.store.mark_input_verified(attempt_id, str(final))
             return _state(verified)
-        finally:
-            temporary.unlink(missing_ok=True)
+
+    @app.put("/internal/v1/jobs/{attempt_id}/telemetry-input")
+    async def upload_telemetry(attempt_id: str, request: Request):
+        found = record(attempt_id)
+        expected = found["payload"].get("telemetryInput")
+        if expected is None or expected["outcome"] != "EXTRACTED_VALID":
+            raise WorkerStoreError("INVALID_STATE", 409)
+        if request.headers.getlist("content-type") != [TELEMETRY_MEDIA_TYPE]:
+            raise WorkerStoreError("INVALID_INPUT", 422)
+        lengths = request.headers.getlist("content-length")
+        hashes = request.headers.getlist("x-content-sha256")
+        if ((lengths and lengths != [str(expected["bytes"])]) or
+                (hashes and hashes != [expected["sha256"]])):
+            raise WorkerStoreError("INPUT_CHECKSUM_MISMATCH", 422)
+        directory = _safe_path(root, attempt_id)
+        final = _safe_path(root, attempt_id, TELEMETRY_INPUT_NAME)
+        if found["state"] != "AWAITING_INPUT" and not final.is_file():
+            raise WorkerStoreError("INVALID_STATE", 409)
+        app.state.capacity_checker(root, found["payload"], app.state.store)
+        directory.mkdir(exist_ok=True)
+        async with _receive_verified_file(request, directory, expected) as upload:
+            def publish(allow_create):
+                if allow_create:
+                    _publish_or_verify(upload, final, expected)
+                elif final.is_file():
+                    _verify_file(final, expected)
+                else:
+                    raise WorkerStoreError("INVALID_STATE", 409)
+            return _state(app.state.store.publish_telemetry_input(attempt_id, publish))
 
     def completed(attempt_id):
         found = record(attempt_id)

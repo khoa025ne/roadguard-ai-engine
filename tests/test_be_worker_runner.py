@@ -199,6 +199,71 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.model.infer.call_count, 2)
 
 
+    def queue_sidecar(self, expected, *, saved=None, outcome='EXTRACTED_VALID'):
+        self.payload.update(contractVersion='rg-ai-worker-v2', telemetryInput={
+            'outcome': outcome, 'extractorVersion': 'be-ffmpeg-dji-v1', 'streamIndex': 2,
+            'sha256': hashlib.sha256(expected).hexdigest() if expected else None,
+            'bytes': len(expected) if expected else None})
+        self.queue()
+        if saved is not None:
+            (self.root / self.payload['attemptId'] / 'telemetry-input.srt').write_bytes(saved)
+        self.worker.start()
+
+    def test_v2_publishes_unchanged_verified_srt_with_embedded_provenance(self):
+        srt = (b'1\r\n00:00:00,100 --> 00:00:00,400\r\nGPS (106.5, 10.5, 42)\r\n\r\n'
+               b'2\r\n00:00:00,800 --> 00:00:01,200\r\n[latitude: 10.5] [longitude: 106.5]\r\n')
+        self.queue_sidecar(srt, saved=srt)
+        saved = self.worker.run_once()
+        self.assertEqual(saved['state'], 'COMPLETED')
+        result = validate_result(saved['result'], self.payload)
+        telemetry = result['telemetry']
+        self.assertEqual((telemetry['source'], telemetry['outcome'], telemetry['streamIndex'],
+                          telemetry['extractorVersion']), ('EMBEDDED', 'EXTRACTED_VALID', 2, 'be-ffmpeg-dji-v1'))
+        artifact = telemetry['srtArtifact']
+        self.assertEqual((artifact['sha256'], artifact['bytes']), (hashlib.sha256(srt).hexdigest(), len(srt)))
+        self.assertEqual((self.root / self.payload['attemptId'] / 'artifacts' / artifact['artifactId']).read_bytes(), srt)
+        self.assertEqual([d['timestampMs'] for d in result['detections']], [0, 830])
+        self.extractor.assert_not_called()
+
+    def test_v2_missing_optional_sidecar_does_not_prevent_inference(self):
+        self.queue_sidecar(b'admitted-but-delivery-failed')
+        saved = self.worker.run_once()
+        self.assertEqual(saved['state'], 'COMPLETED')
+        self.assertEqual(saved['result']['telemetry']['outcome'], 'EXTRACTION_FAILED')
+        self.assertIsNone(saved['result']['telemetry']['srtArtifact'])
+        self.assertEqual(len(saved['result']['detections']), 2)
+        self.extractor.assert_not_called()
+
+    def test_v2_degrades_verified_invalid_srt_to_safe_outcome(self):
+        invalid = b'1\n00:00:00,600 --> 00:00:00,400\nGPS (106.5, 10.5, 42)\n'
+        self.queue_sidecar(invalid, saved=invalid)
+        saved = self.worker.run_once()
+        self.assertEqual(saved['state'], 'COMPLETED')
+        self.assertEqual(saved['result']['telemetry']['outcome'], 'INVALID_TELEMETRY')
+        self.assertIsNone(saved['result']['telemetry']['srtArtifact'])
+        self.assertEqual(len(saved['result']['detections']), 2)
+        self.extractor.assert_not_called()
+
+    def test_v2_rechecks_checksum_of_sidecar_after_publication(self):
+        valid = b'1\n00:00:00,000 --> 00:00:00,400\nGPS (106.5, 10.5, 42)\n'
+        self.queue_sidecar(valid, saved=valid.replace(b'106.5', b'107.5'))
+        saved = self.worker.run_once()
+        self.assertEqual(saved['state'], 'COMPLETED')
+        self.assertEqual(saved['result']['telemetry']['outcome'], 'EXTRACTION_FAILED')
+        self.assertIsNone(saved['result']['telemetry']['srtArtifact'])
+        self.extractor.assert_not_called()
+
+    def test_v2_preserves_be_extraction_outcome_without_reading_a_sidecar(self):
+        self.queue_sidecar(None, saved=b'stray-file', outcome='INVALID_TELEMETRY')
+        saved = self.worker.run_once()
+        self.assertEqual(saved['state'], 'COMPLETED')
+        self.assertEqual(saved['result']['telemetry'], {
+            'source': 'NONE', 'outcome': 'INVALID_TELEMETRY', 'streamIndex': 2,
+            'extractorVersion': 'be-ffmpeg-dji-v1', 'sourceVideoSha256': self.payload['inputSha256'],
+            'srtArtifact': None})
+        self.extractor.assert_not_called()
+
+
 class MediaProcessBoundsTests(unittest.TestCase):
     def test_nonzero_container_origin_is_shared_with_subtitle_timeline(self):
         metadata = {'streams': [{'codec_type': 'video', 'width': 100, 'height': 80}],
@@ -210,6 +275,16 @@ class MediaProcessBoundsTests(unittest.TestCase):
         self.assertEqual((width, height, duration, pts), (100, 80, 1000, [(0, 0.), (1, .5)]))
         self.assertEqual(pts.origin_seconds, '10.125000')
         self.assertEqual(pts.source_pts, {0: '10.125000', 1: '10.625000'})
+
+    def test_pts_scan_allows_300_seconds_under_its_bounded_capture(self):
+        metadata = {'streams': [{'codec_type': 'video', 'width': 100, 'height': 80}],
+                    'format': {'duration': '2', 'start_time': '0'}}
+        frames = {'frames': [{'best_effort_timestamp_time': '0'}]}
+        with patch.object(runner, '_bounded_command',
+                          side_effect=[json.dumps(metadata).encode(), json.dumps(frames).encode()]) as command:
+            runner.FFmpegMedia().probe('fixture.mp4', lambda: None)
+        self.assertIn('-show_frames', command.call_args.args[0])
+        self.assertEqual(command.call_args.kwargs.get('timeout'), 300)
 
     def test_origin_subtraction_preserves_initial_video_gap(self):
         metadata = {'streams': [{'codec_type': 'video', 'width': 100, 'height': 80}],

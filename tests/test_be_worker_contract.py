@@ -1,5 +1,6 @@
 """Private worker golden fixtures, strict admission and geometry checks."""
 import copy
+import hashlib
 import json
 import unittest
 from pathlib import Path
@@ -45,6 +46,52 @@ class WorkerContractTests(unittest.TestCase):
             for value in values:
                 with self.subTest(name=name, value=value), self.assertRaises(ValidationError):
                     validate_admission(dict(self.admission, **{name: value}))
+
+    def test_golden_v2_admission_matches_raw_sidecar_bytes(self):
+        fixture = FIXTURES.with_name("ai-worker-v2")
+        payload = json.loads((fixture / "admission.json").read_text())
+        raw = (fixture / "telemetry.srt").read_bytes()
+        normalized = validate_admission(payload)
+        self.assertEqual(normalized, payload)
+        self.assertEqual(normalized["telemetryInput"]["bytes"], len(raw))
+        self.assertEqual(normalized["telemetryInput"]["sha256"], hashlib.sha256(raw).hexdigest())
+
+    def test_v2_result_echoes_strict_telemetry_admission(self):
+        sidecar = {"outcome": "EXTRACTED_VALID", "streamIndex": 2, "extractorVersion": "be-ffmpeg-dji-v1",
+                   "sha256": "a" * 64, "bytes": 63}
+        payload = dict(self.admission, contractVersion="rg-ai-worker-v2", telemetryInput=sidecar)
+        self.assertEqual(validate_admission(payload), payload)
+        result = json.loads((FIXTURES / "result.json").read_text())
+        result.update(payload)
+        artifact = {"artifactId": self.admission["jobId"], "mediaType": "application/x-subrip",
+                    "sha256": sidecar["sha256"], "bytes": sidecar["bytes"]}
+        result["telemetry"].update(source="EMBEDDED", outcome="EXTRACTED_VALID", streamIndex=2,
+                                   extractorVersion="be-ffmpeg-dji-v1", srtArtifact=artifact)
+        self.assertEqual(validate_result(result, payload), result)
+        for invalid_telemetry in (dict(result["telemetry"], streamIndex=3),
+                                  dict(result["telemetry"], source="PAIRED_SRT"),
+                                  dict(result["telemetry"], srtArtifact=dict(artifact, sha256="b" * 64))):
+            with self.subTest(telemetry=invalid_telemetry), self.assertRaises(ValidationError):
+                validate_result(dict(result, telemetry=invalid_telemetry), payload)
+        with self.assertRaises(ValidationError):
+            validate_result(dict(result, telemetryInput=dict(sidecar, streamIndex=3)), payload)
+
+    def test_v2_admission_requires_exact_telemetry_fields_and_integrity(self):
+        sidecar = {"outcome": "EXTRACTED_VALID", "streamIndex": 2, "extractorVersion": "be-ffmpeg-dji-v1",
+                   "sha256": "a" * 64, "bytes": 63}
+        payload = dict(self.admission, contractVersion="rg-ai-worker-v2", telemetryInput=sidecar)
+        for field in sidecar:
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                validate_admission(dict(payload, telemetryInput={key: sidecar[key] for key in sidecar if key != field}))
+        for fields in ({"path": "item"}, {"streamIndex": None}, {"streamIndex": True}, {"streamIndex": -1},
+                       {"sha256": None}, {"bytes": True}, {"bytes": 16 * 1024 * 1024 + 1},
+                       {"extractorVersion": "other"}, {"outcome": "NO_SUBTITLE_STREAM"}):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                validate_admission(dict(payload, telemetryInput=dict(sidecar, **fields)))
+        with self.assertRaises(ValidationError):
+            validate_admission(dict(self.admission, telemetryInput=sidecar))
+        absent = dict(sidecar, outcome="NO_SUBTITLE_STREAM", streamIndex=None, bytes=None, sha256=None)
+        self.assertEqual(validate_admission(dict(payload, telemetryInput=absent))["telemetryInput"], absent)
 
     def test_geometry_and_timestamp_conversion(self):
         self.assertEqual(normalized_bbox([100, 50, 300, 150], 1000, 500), [0.1, 0.1, 0.2, 0.2])

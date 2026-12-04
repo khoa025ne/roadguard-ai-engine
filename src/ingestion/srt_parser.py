@@ -66,6 +66,11 @@ class DJISRTParser:
         re.DOTALL
     )
 
+    EMBEDDED_TIMING = re.compile(
+        r"(\d{2}:[0-5]\d:[0-5]\d,\d{3})\s*-->\s*(\d{2}:[0-5]\d:[0-5]\d,\d{3})",
+        re.ASCII
+    )
+
     def __init__(self, drone_specs: dict = None):
         self.specs = drone_specs or self.DJI_MINI_2_SE
 
@@ -82,13 +87,29 @@ class DJISRTParser:
         return (altitude_m * 1000.0 * self.specs["sensor_width_mm"]) / \
                (self.specs["focal_length_actual_mm"] * self.specs["image_width_px"])
 
-    def parse_srt_block(self, content: str, start_ms: int) -> Optional[FrameTelemetry]:
+    def parse_srt_block(self, content: str, start_ms: int, *, strict_gps: bool = False) -> Optional[FrameTelemetry]:
         """Parse nội dung text trong một block phụ đề SRT."""
         number = r"([-+]?\d+(?:\.\d+)?)"
-        labelled_lat = re.search(r"\[(?:latitude|lat)\s*:\s*" + number + r"\]", content, re.I)
-        labelled_lon = re.search(r"\[(?:longitude|lon)\s*:\s*" + number + r"\]", content, re.I)
-        gps = re.search(r"GPS\s*\(\s*" + number + r"\s*,\s*" + number +
-                        r"(?:\s*,\s*" + number + r")?\s*\)", content, re.I)
+        latitude_pattern = re.compile(r"\[(?:latitude|lat)\s*:\s*" + number + r"\]", re.I)
+        longitude_pattern = re.compile(r"\[(?:longitude|lon)\s*:\s*" + number + r"\]", re.I)
+        gps_prefix = r"(?<![A-Za-z])" if strict_gps else ""
+        gps_pattern = re.compile(gps_prefix + r"GPS\s*\(\s*" + number + r"\s*,\s*" + number +
+                                 r"(?:\s*,\s*" + number + r")?\s*\)", re.I)
+        def match(pattern):
+            if not strict_gps:
+                return pattern.search(content)
+            matches = pattern.finditer(content)
+            first = next(matches, None)
+            if next(matches, None) is not None:
+                raise ValueError("Ambiguous drone GPS")
+            return first
+
+        labelled_lat = match(latitude_pattern)
+        labelled_lon = match(longitude_pattern)
+        gps = match(gps_pattern)
+        if strict_gps and not ((gps and not labelled_lat and not labelled_lon) or
+                               (not gps and labelled_lat and labelled_lon)):
+            raise ValueError("Missing or ambiguous drone GPS")
         lat = lon = third = None
         gps_status = "missing"
         if labelled_lat and labelled_lon:
@@ -133,6 +154,30 @@ class DJISRTParser:
             gps_third_value=third,
             raw_text=content.strip(),
         )
+
+    def validate_embedded(self, content: str, duration_ms: int) -> None:
+        """Validate the DJI sidecar timeline using the BE embedded cue rules."""
+        normalized = content.lstrip("\ufeff").replace("\r\n", "\n").strip()
+        blocks = re.split(r"\n(?:[ \t]*\n)+", normalized, maxsplit=20_000)
+        if len(blocks) > 20_000:
+            raise ValueError("Too many telemetry cues")
+        previous_end = 0
+        for index, block in enumerate(blocks, 1):
+            lines = block.split("\n", 2)
+            if len(lines) != 3 or not re.fullmatch(r"[0-9]{1,10}", lines[0]) or int(lines[0]) != index:
+                raise ValueError("Invalid SRT cue numbering")
+            interval = self.EMBEDDED_TIMING.fullmatch(lines[1])
+            if not interval:
+                raise ValueError("Invalid SRT cue interval")
+            start, end = (self.parse_timestamp_ms(timestamp) for timestamp in interval.groups())
+            if index == len(blocks):
+                end = min(end, duration_ms)
+            if not previous_end <= start < end <= duration_ms:
+                raise ValueError("Invalid SRT cue interval")
+            row = self.parse_srt_block(lines[2], start, strict_gps=True)
+            if row.latitude is None or row.longitude is None:
+                raise ValueError("Invalid drone GPS")
+            previous_end = end
 
     def parse_file(self, srt_path: str | Path) -> List[FrameTelemetry]:
         """Đọc và parse toàn bộ file SRT thành danh sách FrameTelemetry."""
