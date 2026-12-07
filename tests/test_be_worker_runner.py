@@ -1,8 +1,10 @@
 """Mock mechanics tests: these do not certify checkpoint inference."""
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import sys
 import unittest
@@ -12,7 +14,8 @@ from uuid import uuid4
 from src.api import be_worker_runner as runner
 from src.api.be_worker_contract import SOURCE_CLASSES, validate_result
 from src.api.be_worker_store import WorkerStore
-from src.ingestion.embedded_srt import ExtractionError
+
+CONTINUOUS_SRT = b'1\n00:00:00,000 --> 00:00:01,000\nGPS (106.5, 10.5, 42)\n'
 
 
 class RunnerTests(unittest.TestCase):
@@ -35,10 +38,9 @@ class RunnerTests(unittest.TestCase):
                 Image.new('RGB', (100, 80)).save(path)
                 yield timestamp, path
         self.media.frames.side_effect = frames
-        self.extractor = Mock(side_effect=ExtractionError('NO_SUBTITLE_STREAM'))
         self.worker = runner.WorkerRunner(self.root, self.store, self.checkpoint,
             checkpoint_sha256=self.digest, model_factory=lambda _: self.model,
-            media=self.media, telemetry_extractor=self.extractor)
+            media=self.media)
         self.addCleanup(self.worker.close)
         ids = {key: str(uuid4()) for key in ('projectId', 'jobId', 'attemptId', 'datasetId', 'sourceVideoFileId', 'modelVersionId')}
         self.payload = dict(ids, contractVersion='rg-ai-worker-v1', manifestHash='a'*64,
@@ -46,12 +48,19 @@ class RunnerTests(unittest.TestCase):
             inputSha256=hashlib.sha256(b'video').hexdigest(), inputBytes=5, inputWidth=100,
             inputHeight=80, inputDurationMs=1000, sampleFps=2., maxFrames=3)
 
-    def queue(self):
+    def _publish_video(self):
         self.store.admit(self.payload)
         path = self.root / self.payload['attemptId'] / 'input.mp4'
         path.parent.mkdir()
         path.write_bytes(b'video')
         self.store.mark_input_verified(self.payload['attemptId'], str(path))
+        return path.parent
+
+    def queue(self):
+        self._with_srt(CONTINUOUS_SRT)
+        directory = self._publish_video()
+        self.store.publish_telemetry_input(self.payload['attemptId'],
+            lambda allow: (directory / 'telemetry-input.srt').write_bytes(CONTINUOUS_SRT))
 
     def test_completion_preserves_actual_pts_geometry_and_replay(self):
         self.queue()
@@ -68,7 +77,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result['detections'][0]['bbox'], [.1, .25, .4, .5])
         self.assertEqual(result['detections'][0]['sourceClass'], 'repair')
         self.assertEqual(result['telemetry']['sourceVideoSha256'], self.payload['inputSha256'])
-        self.assertEqual(result['telemetry']['outcome'], 'NO_SUBTITLE_STREAM')
+        self.assertEqual(result['telemetry']['outcome'], 'EXTRACTED_VALID')
         for artifact in [result['rawArtifact'], *result['frameArtifacts']]:
             data = (self.root / self.payload['attemptId'] / 'artifacts' / artifact['artifactId']).read_bytes()
             self.assertEqual(hashlib.sha256(data).hexdigest(), artifact['sha256'])
@@ -77,7 +86,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.model.infer.call_count, 2)
 
     def test_raw_evidence_retains_absolute_pts_and_container_origin(self):
-        pts = runner.FrameTimeline('10.125000')
+        pts = runner.FrameTimeline('10.125000', (0, 1000))
         pts.extend([(0, 0.), (1, .41), (2, .83)])
         pts.source_pts.update({0: '10.125000', 1: '10.535000', 2: '10.955000'})
         self.media.probe.return_value = (100, 80, 1000, pts)
@@ -182,12 +191,11 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.worker.run_once()['state'], 'FAILED')
 
     def test_telemetry_artifact_provenance_uses_verified_video(self):
-        def extract(video, output, **options):
-            self.assertEqual(hashlib.sha256(video.read_bytes()).hexdigest(), self.payload['inputSha256'])
-            output.write_bytes(b'unit-only-derived-srt')
-            return {'stream_index': 2}
-        self.extractor.side_effect = extract
         self.queue()
+        def infer(frame):
+            (self.root / self.payload['attemptId'] / 'telemetry-input.srt').write_bytes(b'new bytes')
+            return self.model.infer.return_value
+        self.model.infer.side_effect = infer
         self.worker.start()
         saved = self.worker.run_once()
         self.assertEqual(saved['state'], 'COMPLETED')
@@ -195,23 +203,34 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((telemetry['source'], telemetry['outcome'], telemetry['streamIndex']),
                          ('EMBEDDED', 'EXTRACTED_VALID', 2))
         artifact = telemetry['srtArtifact']
-        self.assertEqual(artifact['sha256'], hashlib.sha256(b'unit-only-derived-srt').hexdigest())
+        self.assertEqual(artifact['sha256'], hashlib.sha256(CONTINUOUS_SRT).hexdigest())
         self.assertEqual(self.model.infer.call_count, 2)
 
 
-    def queue_sidecar(self, expected, *, saved=None, outcome='EXTRACTED_VALID'):
+    def _with_srt(self, expected, outcome='EXTRACTED_VALID', source=None):
+        paired = source == 'PAIRED_SRT'
         self.payload.update(contractVersion='rg-ai-worker-v2', telemetryInput={
-            'outcome': outcome, 'extractorVersion': 'be-ffmpeg-dji-v1', 'streamIndex': 2,
+            'outcome': outcome, 'extractorVersion': 'be-paired-srt-v1' if paired else 'be-ffmpeg-dji-v1',
+            'streamIndex': None if paired else 2,
             'sha256': hashlib.sha256(expected).hexdigest() if expected else None,
             'bytes': len(expected) if expected else None})
-        self.queue()
+        if source is not None:
+            self.payload['telemetryInput']['source'] = source
+
+    def queue_sidecar(self, expected, *, saved=None, outcome='EXTRACTED_VALID', source=None):
+        self._with_srt(expected, outcome, source)
+        directory = self._publish_video()
+        # Simulate an attempt queued by the older worker before deployment.
+        with closing(sqlite3.connect(self.store.db_path)) as connection, connection:
+            connection.execute("UPDATE worker_attempts SET state='QUEUED' WHERE attempt_id=?",
+                               (self.payload['attemptId'],))
         if saved is not None:
-            (self.root / self.payload['attemptId'] / 'telemetry-input.srt').write_bytes(saved)
+            (directory / 'telemetry-input.srt').write_bytes(saved)
         self.worker.start()
 
     def test_v2_publishes_unchanged_verified_srt_with_embedded_provenance(self):
-        srt = (b'1\r\n00:00:00,100 --> 00:00:00,400\r\nGPS (106.5, 10.5, 42)\r\n\r\n'
-               b'2\r\n00:00:00,800 --> 00:00:01,200\r\n[latitude: 10.5] [longitude: 106.5]\r\n')
+        srt = (b'1\r\n00:00:00,000 --> 00:00:00,400\r\nGPS (106.5, 10.5, 42)\r\n\r\n'
+               b'2\r\n00:00:00,400 --> 00:00:01,200\r\n[latitude: 10.5] [longitude: 106.5]\r\n')
         self.queue_sidecar(srt, saved=srt)
         saved = self.worker.run_once()
         self.assertEqual(saved['state'], 'COMPLETED')
@@ -223,50 +242,69 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((artifact['sha256'], artifact['bytes']), (hashlib.sha256(srt).hexdigest(), len(srt)))
         self.assertEqual((self.root / self.payload['attemptId'] / 'artifacts' / artifact['artifactId']).read_bytes(), srt)
         self.assertEqual([d['timestampMs'] for d in result['detections']], [0, 830])
-        self.extractor.assert_not_called()
 
-    def test_v2_missing_optional_sidecar_does_not_prevent_inference(self):
+    def test_v2_uses_normalized_video_track_bounds_for_paired_srt(self):
+        pts = runner.FrameTimeline('10.000000', (100, 900))
+        pts.extend([(0, .1), (1, .6)])
+        pts.source_pts.update({0: '10.100000', 1: '10.600000'})
+        self.media.probe.return_value = (100, 80, 1000, pts)
+        srt = b'1\n00:00:00,100 --> 00:00:00,900\nGPS (106.5, 10.5, 42)\n'
+        self.queue_sidecar(srt, saved=srt, source='PAIRED_SRT')
+        result = self.worker.run_once()['result']
+        self.assertEqual(result['telemetry']['source'], 'PAIRED_SRT')
+        self.assertIsNone(result['telemetry']['streamIndex'])
+        self.assertEqual([d['timestampMs'] for d in result['detections']], [100, 600])
+
+    def test_v2_rejects_selected_frame_at_exclusive_end(self):
+        self.media.probe.return_value = (100, 80, 1000, [(0, 0.0), (1, 1.0)])
+        self.queue_sidecar(CONTINUOUS_SRT, saved=CONTINUOUS_SRT)
+        self.assert_telemetry_failure('TELEMETRY_TIMELINE_INVALID')
+
+    def test_previously_queued_v2_with_missing_sidecar_fails_before_model(self):
         self.queue_sidecar(b'admitted-but-delivery-failed')
-        saved = self.worker.run_once()
-        self.assertEqual(saved['state'], 'COMPLETED')
-        self.assertEqual(saved['result']['telemetry']['outcome'], 'EXTRACTION_FAILED')
-        self.assertIsNone(saved['result']['telemetry']['srtArtifact'])
-        self.assertEqual(len(saved['result']['detections']), 2)
-        self.extractor.assert_not_called()
+        self.assert_telemetry_failure('TELEMETRY_INPUT_MISSING')
 
-    def test_v2_degrades_verified_invalid_srt_to_safe_outcome(self):
+    def test_v2_rejects_invalid_srt_before_model(self):
         invalid = b'1\n00:00:00,600 --> 00:00:00,400\nGPS (106.5, 10.5, 42)\n'
         self.queue_sidecar(invalid, saved=invalid)
-        saved = self.worker.run_once()
-        self.assertEqual(saved['state'], 'COMPLETED')
-        self.assertEqual(saved['result']['telemetry']['outcome'], 'INVALID_TELEMETRY')
-        self.assertIsNone(saved['result']['telemetry']['srtArtifact'])
-        self.assertEqual(len(saved['result']['detections']), 2)
-        self.extractor.assert_not_called()
+        self.assert_telemetry_failure('TELEMETRY_TIMELINE_INVALID')
 
     def test_v2_rechecks_checksum_of_sidecar_after_publication(self):
-        valid = b'1\n00:00:00,000 --> 00:00:00,400\nGPS (106.5, 10.5, 42)\n'
+        valid = b'1\n00:00:00,000 --> 00:00:01,000\nGPS (106.5, 10.5, 42)\n'
         self.queue_sidecar(valid, saved=valid.replace(b'106.5', b'107.5'))
-        saved = self.worker.run_once()
-        self.assertEqual(saved['state'], 'COMPLETED')
-        self.assertEqual(saved['result']['telemetry']['outcome'], 'EXTRACTION_FAILED')
-        self.assertIsNone(saved['result']['telemetry']['srtArtifact'])
-        self.extractor.assert_not_called()
+        self.assert_telemetry_failure('TELEMETRY_INPUT_MISMATCH')
 
-    def test_v2_preserves_be_extraction_outcome_without_reading_a_sidecar(self):
+    def test_previously_queued_v2_with_unproven_sidecar_fails_before_model(self):
         self.queue_sidecar(None, saved=b'stray-file', outcome='INVALID_TELEMETRY')
+        self.assert_telemetry_failure('TELEMETRY_INPUT_REQUIRED')
+
+    def test_v2_rechecks_length_of_sidecar_after_publication(self):
+        valid = b'1\n00:00:00,000 --> 00:00:01,000\nGPS (106.5, 10.5, 42)\n'
+        self.queue_sidecar(valid, saved=valid[:-1])
+        self.assert_telemetry_failure('TELEMETRY_INPUT_MISMATCH')
+
+    def test_v2_rejects_one_millisecond_gap_before_model(self):
+        gap = (b'1\n00:00:00,000 --> 00:00:00,400\nGPS (106.5, 10.5, 42)\n\n'
+               b'2\n00:00:00,401 --> 00:00:01,000\nGPS (106.5, 10.5, 42)\n')
+        self.queue_sidecar(gap, saved=gap)
+        self.assert_telemetry_failure('TELEMETRY_TIMELINE_INVALID')
+
+    def test_previously_queued_v1_fails_before_model(self):
+        self._publish_video()
+        self.worker.start()
+        self.assert_telemetry_failure('TELEMETRY_INPUT_REQUIRED')
+
+    def assert_telemetry_failure(self, code):
         saved = self.worker.run_once()
-        self.assertEqual(saved['state'], 'COMPLETED')
-        self.assertEqual(saved['result']['telemetry'], {
-            'source': 'NONE', 'outcome': 'INVALID_TELEMETRY', 'streamIndex': 2,
-            'extractorVersion': 'be-ffmpeg-dji-v1', 'sourceVideoSha256': self.payload['inputSha256'],
-            'srtArtifact': None})
-        self.extractor.assert_not_called()
+        self.assertEqual((saved['state'], saved['error_code']), ('FAILED', code))
+        self.assertIsNone(saved['result'])
+        self.model.infer.assert_not_called()
 
 
 class MediaProcessBoundsTests(unittest.TestCase):
     def test_nonzero_container_origin_is_shared_with_subtitle_timeline(self):
-        metadata = {'streams': [{'codec_type': 'video', 'width': 100, 'height': 80}],
+        metadata = {'streams': [{'codec_type': 'video', 'width': 100, 'height': 80,
+                                'start_time': '10.125000', 'duration': '0.999500'}],
                     'format': {'duration': '1.000000', 'start_time': '10.125000'}}
         frames = {'frames': [{'best_effort_timestamp_time': '10.125000'},
                              {'best_effort_timestamp_time': '10.625000'}]}
@@ -274,10 +312,12 @@ class MediaProcessBoundsTests(unittest.TestCase):
             width, height, duration, pts = runner.FFmpegMedia().probe('fixture.mp4', lambda: None)
         self.assertEqual((width, height, duration, pts), (100, 80, 1000, [(0, 0.), (1, .5)]))
         self.assertEqual(pts.origin_seconds, '10.125000')
+        self.assertEqual(pts.video_bounds_ms, (0, 1000))
         self.assertEqual(pts.source_pts, {0: '10.125000', 1: '10.625000'})
 
     def test_pts_scan_allows_300_seconds_under_its_bounded_capture(self):
-        metadata = {'streams': [{'codec_type': 'video', 'width': 100, 'height': 80}],
+        metadata = {'streams': [{'codec_type': 'video', 'width': 100, 'height': 80,
+                                'start_time': '0', 'duration': '1'}],
                     'format': {'duration': '2', 'start_time': '0'}}
         frames = {'frames': [{'best_effort_timestamp_time': '0'}]}
         with patch.object(runner, '_bounded_command',
@@ -287,16 +327,19 @@ class MediaProcessBoundsTests(unittest.TestCase):
         self.assertEqual(command.call_args.kwargs.get('timeout'), 300)
 
     def test_origin_subtraction_preserves_initial_video_gap(self):
-        metadata = {'streams': [{'codec_type': 'video', 'width': 100, 'height': 80}],
+        metadata = {'streams': [{'codec_type': 'video', 'width': 100, 'height': 80,
+                                'start_time': '10.250000', 'duration': '1'}],
                     'format': {'duration': '2', 'start_time': '10'}}
         frames = {'frames': [{'best_effort_timestamp_time': '10.250000'},
                              {'best_effort_timestamp_time': '10.750000'}]}
         with patch.object(runner, '_bounded_command', side_effect=[json.dumps(metadata).encode(), json.dumps(frames).encode()]):
             pts = runner.FFmpegMedia().probe('fixture.mp4', lambda: None)[3]
         self.assertEqual(pts, [(0, .25), (1, .75)])
+        self.assertEqual(pts.video_bounds_ms, (250, 1250))
 
     def test_frame_before_declared_origin_is_rejected_without_clamping(self):
-        metadata = {'streams': [{'codec_type': 'video', 'width': 100, 'height': 80}],
+        metadata = {'streams': [{'codec_type': 'video', 'width': 100, 'height': 80,
+                                'start_time': '10', 'duration': '1'}],
                     'format': {'duration': '2', 'start_time': '10'}}
         frames = {'frames': [{'best_effort_timestamp_time': '9.999999'}]}
         with patch.object(runner, '_bounded_command', side_effect=[json.dumps(metadata).encode(), json.dumps(frames).encode()]):

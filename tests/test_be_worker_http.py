@@ -1,8 +1,10 @@
 """Private HTTP boundary exercises actual durable store and byte publication."""
+from contextlib import closing
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sqlite3
 import tempfile
 from threading import Event
 import unittest
@@ -116,16 +118,23 @@ class WorkerHttpTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), self.srt)
         self.assertCountEqual([item.name for item in path.parent.iterdir()], ["input.mp4", path.name])
 
-    def test_rejected_optional_sidecar_leaves_video_eligible(self):
+    def test_rejected_sidecar_cannot_queue_video(self):
         path = self.admit_v2()
         self.assertEqual(self.client.put(self.url + "/telemetry-input", content=self.srt).status_code, 401)
         self.assertEqual(self.upload_srt(**{"Content-Type": "application/octet-stream"}).status_code, 422)
         self.assertEqual(self.upload_srt(b"X" * len(self.srt)).status_code, 422)
         self.assertEqual(self.upload_srt(self.srt + b"X", **{"Content-Length": str(len(self.srt))}).status_code, 422)
         self.assertFalse(path.exists())
-        self.assertEqual(self.upload().json()["state"], "QUEUED")
-        self.assertEqual(self.upload_srt().status_code, 409)
+        self.assertEqual(self.upload().json()["state"], "AWAITING_INPUT")
+        self.assertEqual(self.upload_srt(b"X" * len(self.srt)).status_code, 422)
+        self.assertEqual(self.client.get(self.url, headers=self.auth).json()["state"], "AWAITING_INPUT")
         self.assertFalse(path.exists())
+        restarted = create_app(self.root, TOKEN)
+        restarted.state.capacity_checker = lambda *args: None
+        self.client = TestClient(restarted)
+        self.assertEqual(self.upload().json()["state"], "AWAITING_INPUT")
+        self.assertEqual(self.upload_srt().json()["state"], "QUEUED")
+        self.assertEqual(self.upload().json()["state"], "QUEUED")
 
     def test_parallel_sidecar_uploads_keep_one_attempt_artifact(self):
         path = self.admit_v2()
@@ -135,7 +144,7 @@ class WorkerHttpTests(unittest.TestCase):
         self.assertEqual([item.name for item in path.parent.iterdir()], [path.name])
         self.assertEqual(path.read_bytes(), self.srt)
 
-    def test_in_flight_sidecar_cannot_first_publish_after_video_queues(self):
+    def test_in_flight_sidecar_queues_only_after_its_verified_publication(self):
         path = self.admit_v2()
         started = Event()
         finish = Event()
@@ -150,11 +159,19 @@ class WorkerHttpTests(unittest.TestCase):
             response = pool.submit(self.upload_srt, body())
             try:
                 self.assertTrue(started.wait(5))
-                self.assertEqual(self.upload().json()["state"], "QUEUED")
+                self.assertEqual(self.upload().json()["state"], "AWAITING_INPUT")
+                self.assertIsNone(self.app.state.store.claim_next())
             finally:
                 finish.set()
-            self.assertEqual(response.result(timeout=5).status_code, 409)
-        self.assertFalse(path.exists())
+            self.assertEqual(response.result(timeout=5).json()["state"], "QUEUED")
+        self.assertEqual(path.read_bytes(), self.srt)
+
+    def test_unmarked_sidecar_does_not_queue_until_verified_replay(self):
+        path = self.admit_v2()
+        path.parent.mkdir()
+        path.write_bytes(self.srt)
+        self.assertEqual(self.upload().json()["state"], "AWAITING_INPUT")
+        self.assertEqual(self.upload_srt().json()["state"], "QUEUED")
 
     def test_capacity_failure_has_safe_error(self):
         from src.api.be_worker_store import WorkerStoreError
@@ -235,6 +252,13 @@ class WorkerHttpTests(unittest.TestCase):
         self.assertEqual(self.client.get(unknown, headers=self.auth).status_code, 404)
         path.write_bytes(b"corruption")
         self.assertEqual(self.client.get(artifact_url, headers=self.auth).status_code, 422)
+
+    def test_opening_pre_gate_database_preserves_existing_v1_result(self):
+        result, _, _ = self.complete()
+        with closing(sqlite3.connect(self.app.state.store.db_path)) as connection, connection:
+            connection.execute("ALTER TABLE worker_attempts DROP COLUMN telemetry_verified")
+        self.client = TestClient(create_app(self.root, TOKEN))
+        self.assertEqual(self.client.get(self.url + "/result", headers=self.auth).json(), result)
 
     def test_symlinked_attempt_directory_is_rejected(self):
         self.admit()

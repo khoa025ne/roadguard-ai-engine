@@ -2,7 +2,8 @@
 
 Input publication uses a unique same-directory temporary file and an atomic
 non-replacing rename/link. A crash between publication and the SQLite marker is
-reconciled by an identical upload: verify the published bytes, then mark queued.
+reconciled by an identical upload: verify the published bytes, then mark that
+input ready. A verified v2 attempt queues after both inputs are ready.
 Never infer a verified marker merely from the presence of a filename.
 """
 from contextlib import asynccontextmanager

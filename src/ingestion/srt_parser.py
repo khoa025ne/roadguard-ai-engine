@@ -155,13 +155,14 @@ class DJISRTParser:
             raw_text=content.strip(),
         )
 
-    def validate_embedded(self, content: str, duration_ms: int) -> None:
-        """Validate the DJI sidecar timeline using the BE embedded cue rules."""
+    def validate_embedded(self, content: str, duration_ms: int, *, coverage_start_ms: int) -> None:
+        """Require continuous DJI GPS from the normalized video start to its end."""
         normalized = content.lstrip("\ufeff").replace("\r\n", "\n").strip()
         blocks = re.split(r"\n(?:[ \t]*\n)+", normalized, maxsplit=20_000)
         if len(blocks) > 20_000:
             raise ValueError("Too many telemetry cues")
         previous_end = 0
+        covered_through = coverage_start_ms
         for index, block in enumerate(blocks, 1):
             lines = block.split("\n", 2)
             if len(lines) != 3 or not re.fullmatch(r"[0-9]{1,10}", lines[0]) or int(lines[0]) != index:
@@ -178,6 +179,12 @@ class DJISRTParser:
             if row.latitude is None or row.longitude is None:
                 raise ValueError("Invalid drone GPS")
             previous_end = end
+            if end > covered_through:
+                if start > covered_through:
+                    raise ValueError("Gap in GPS coverage")
+                covered_through = end
+        if covered_through != duration_ms:
+            raise ValueError("GPS coverage ends before the video")
 
     def parse_file(self, srt_path: str | Path) -> List[FrameTelemetry]:
         """Đọc và parse toàn bộ file SRT thành danh sách FrameTelemetry."""

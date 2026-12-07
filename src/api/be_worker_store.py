@@ -58,11 +58,15 @@ class WorkerStore:
                     updated_at REAL NOT NULL,
                     input_deadline REAL NOT NULL,
                     input_marker TEXT,
+                    telemetry_verified INTEGER NOT NULL DEFAULT 0,
                     cancellation_requested INTEGER NOT NULL DEFAULT 0,
                     result_json TEXT,
                     error_code TEXT
                 )
             """)
+            columns = {column["name"] for column in connection.execute("PRAGMA table_info(worker_attempts)")}
+            if "telemetry_verified" not in columns:
+                connection.execute("ALTER TABLE worker_attempts ADD COLUMN telemetry_verified INTEGER NOT NULL DEFAULT 0")
             connection.execute("""CREATE UNIQUE INDEX IF NOT EXISTS worker_one_running
                 ON worker_attempts(state) WHERE state = 'RUNNING'""")
 
@@ -95,6 +99,7 @@ class WorkerStore:
             "updated_at": row["updated_at"],
             "input_deadline": row["input_deadline"],
             "input_marker": row["input_marker"],
+            "telemetry_verified": bool(row["telemetry_verified"]),
             "cancellation_requested": bool(row["cancellation_requested"]),
             "result": json.loads(row["result_json"]) if row["result_json"] is not None else None,
             "error_code": row["error_code"],
@@ -186,22 +191,32 @@ class WorkerStore:
             return record
         if record["state"] != "AWAITING_INPUT":
             raise WorkerStoreError("INVALID_STATE")
+        telemetry = record["payload"].get("telemetryInput")
+        waiting_for_telemetry = telemetry and telemetry["outcome"] == "EXTRACTED_VALID" and not record["telemetry_verified"]
+        state = "AWAITING_INPUT" if waiting_for_telemetry else "QUEUED"
         connection.execute("""UPDATE worker_attempts
-            SET input_marker=?, state='QUEUED', updated_at=? WHERE attempt_id=?""",
-            (marker, now, attempt_id))
+            SET input_marker=?, state=?, updated_at=? WHERE attempt_id=?""", (marker, state, now, attempt_id))
         return self._find(connection, attempt_id)
 
     def publish_telemetry_input(self, attempt_id, publish):
-        """Serialize sidecar publication against the transition to QUEUED.
-
-        The caller owns atomic file publication and integrity checks. A published
-        sidecar is independently verified when read, including after restart.
-        """
+        """Acknowledge the verified sidecar and queue atomically if video is ready."""
         with self._transaction() as connection:
-            self._expire(connection, self.clock())
+            now = self.clock()
+            self._expire(connection, now)
             record = self._find(connection, attempt_id)
-            publish(record["state"] == "AWAITING_INPUT")
-            return record
+            if record["telemetry_verified"] or record["error_code"] != "INPUT_TIMEOUT":
+                awaiting = record["state"] == "AWAITING_INPUT"
+                # Old records may lack a sidecar marker. A matching file can
+                # still be replayed after queueing, without creating it then.
+                publish(awaiting)
+                if awaiting and not record["telemetry_verified"]:
+                    state = "QUEUED" if record["input_marker"] is not None else "AWAITING_INPUT"
+                    connection.execute("""UPDATE worker_attempts
+                        SET telemetry_verified=1, state=?, updated_at=? WHERE attempt_id=?""",
+                        (state, now, attempt_id))
+                    return self._find(connection, attempt_id)
+                return record
+        raise WorkerStoreError("INVALID_STATE")
 
     def claim_next(self):
         """Atomically claim the earliest admitted queued attempt, if none runs."""

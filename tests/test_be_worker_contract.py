@@ -93,6 +93,30 @@ class WorkerContractTests(unittest.TestCase):
         absent = dict(sidecar, outcome="NO_SUBTITLE_STREAM", streamIndex=None, bytes=None, sha256=None)
         self.assertEqual(validate_admission(dict(payload, telemetryInput=absent))["telemetryInput"], absent)
 
+    def test_v2_paired_srt_provenance_has_no_embedded_stream(self):
+        fixture = FIXTURES.with_name("ai-worker-v2")
+        payload = json.loads((fixture / "admission.json").read_text())
+        sidecar = dict(payload["telemetryInput"], source="PAIRED_SRT", streamIndex=None,
+                       extractorVersion="be-paired-srt-v1")
+        payload["telemetryInput"] = sidecar
+        self.assertEqual(validate_admission(payload), payload)
+        with self.assertRaises(ValidationError):
+            validate_admission(dict(payload, telemetryInput=dict(sidecar, extractorVersion="be-ffmpeg-dji-v1")))
+        result = json.loads((FIXTURES / "result.json").read_text())
+        result.update(payload)
+        artifact = {"artifactId": payload["jobId"], "mediaType": "application/x-subrip",
+                    "sha256": sidecar["sha256"], "bytes": sidecar["bytes"]}
+        result["telemetry"].update(source="PAIRED_SRT", outcome="EXTRACTED_VALID", streamIndex=None,
+                                   extractorVersion=sidecar["extractorVersion"],
+                                   sourceVideoSha256=payload["inputSha256"], srtArtifact=artifact)
+        self.assertEqual(validate_result(result, payload), result)
+        with self.assertRaises(ValidationError):
+            validate_result(dict(result, telemetry=dict(result["telemetry"], source="EMBEDDED")), payload)
+        for fields in ({"streamIndex": 2}, {"source": "EMBEDDED"}, {"source": None},
+                       {"outcome": "NO_SUBTITLE_STREAM", "bytes": None, "sha256": None}):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                validate_admission(dict(payload, telemetryInput=dict(sidecar, **fields)))
+
     def test_geometry_and_timestamp_conversion(self):
         self.assertEqual(normalized_bbox([100, 50, 300, 150], 1000, 500), [0.1, 0.1, 0.2, 0.2])
         self.assertEqual(seconds_to_ms(1.2345), 1235)

@@ -8,6 +8,7 @@ from uuid import UUID
 CONTRACT_VERSION = "rg-ai-worker-v1"
 SIDECAR_CONTRACT_VERSION = "rg-ai-worker-v2"
 TELEMETRY_EXTRACTOR_VERSION = "be-ffmpeg-dji-v1"
+PAIRED_TELEMETRY_EXTRACTOR_VERSION = "be-paired-srt-v1"
 TELEMETRY_INPUT_NAME = "telemetry-input.srt"
 TELEMETRY_MEDIA_TYPE = "application/x-subrip"
 TELEMETRY_MAX_BYTES = 16 * 1024 * 1024
@@ -74,13 +75,19 @@ def _admission_fields(payload):
 
 
 def _telemetry_input(value):
-    _keys(value, {"outcome", "streamIndex", "extractorVersion", "sha256", "bytes"}, "telemetryInput")
+    fields = {"outcome", "streamIndex", "extractorVersion", "sha256", "bytes"}
+    paired = type(value) is dict and "source" in value
+    _keys(value, fields | {"source"} if paired else fields, "telemetryInput")
     if value["outcome"] not in TELEMETRY_OUTCOMES:
         _fail("telemetryInput outcome")
-    if value["extractorVersion"] != TELEMETRY_EXTRACTOR_VERSION:
+    expected_version = PAIRED_TELEMETRY_EXTRACTOR_VERSION if paired else TELEMETRY_EXTRACTOR_VERSION
+    if value["extractorVersion"] != expected_version:
         _fail("telemetryInput extractorVersion")
     valid = value["outcome"] == "EXTRACTED_VALID"
-    if valid or value["streamIndex"] is not None:
+    if paired:
+        if value["source"] != "PAIRED_SRT" or not valid or value["streamIndex"] is not None:
+            _fail("telemetryInput source")
+    elif valid or value["streamIndex"] is not None:
         _integer(value["streamIndex"], 0, 2147483647, "telemetryInput streamIndex")
     if valid:
         _hash(value["sha256"], "telemetryInput sha256")
@@ -236,7 +243,7 @@ def _verify_telemetry_result(telemetry, expected):
     outcome = telemetry["outcome"]
     artifact = telemetry["srtArtifact"]
     if outcome == "EXTRACTED_VALID":
-        if (expected["outcome"] != outcome or telemetry["source"] != "EMBEDDED" or
+        if (expected["outcome"] != outcome or telemetry["source"] != expected.get("source", "EMBEDDED") or
                 artifact["sha256"] != expected["sha256"] or artifact["bytes"] != expected["bytes"]):
             _fail("telemetry input artifact")
     else:
