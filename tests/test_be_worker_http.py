@@ -2,12 +2,14 @@
 from contextlib import closing
 import hashlib
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sqlite3
 import tempfile
 from threading import Event
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from src.api.be_worker import create_app
@@ -142,6 +144,19 @@ class WorkerHttpTests(unittest.TestCase):
             statuses = list(pool.map(lambda _: self.upload_srt().status_code, range(2)))
         self.assertEqual(statuses, [200, 200])
         self.assertEqual([item.name for item in path.parent.iterdir()], [path.name])
+        self.assertEqual(path.read_bytes(), self.srt)
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended-length paths")
+    def test_sidecar_upload_accepts_same_path_with_windows_extended_prefix(self):
+        path = self.admit_v2()
+        resolve = Path.resolve
+
+        def resolve_with_prefix(candidate, *args, **kwargs):
+            resolved = resolve(candidate, *args, **kwargs)
+            return Path("\\\\?\\" + str(resolved)) if candidate.name == path.name else resolved
+
+        with patch.object(Path, "resolve", resolve_with_prefix):
+            self.assertEqual(self.upload_srt().status_code, 200)
         self.assertEqual(path.read_bytes(), self.srt)
 
     def test_in_flight_sidecar_queues_only_after_its_verified_publication(self):

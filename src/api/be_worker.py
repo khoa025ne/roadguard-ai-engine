@@ -51,7 +51,14 @@ def _safe_path(root, *parts):
         path = path / part
         if path.is_symlink() or path.is_junction():
             raise WorkerStoreError("UNSAFE_STORAGE", 422)
-    if not path.resolve().is_relative_to(root):
+    resolved = path.resolve()
+    if os.name == "nt" and resolved.drive.startswith("\\\\?\\") and not root.drive.startswith("\\\\?\\"):
+        # A file being published can resolve with an extended Windows prefix.
+        if root.drive.startswith("\\\\"):
+            root = Path("\\\\?\\UNC" + str(root)[1:])
+        else:
+            root = Path("\\\\?\\" + str(root))
+    if not resolved.is_relative_to(root):
         raise WorkerStoreError("UNSAFE_STORAGE", 422)
     return path
 
